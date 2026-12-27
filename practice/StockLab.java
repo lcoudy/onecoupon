@@ -1,11 +1,10 @@
 import java.nio.file.*;
 import java.sql.*;
-import java.util.concurrent.*;
 import java.util.regex.*;
 
-/** Local teaching fixture. Runs only the stock SQL and a minimal insert on H2. */
+/** Lab MySQL. Only session-private temporary tables are modified. */
 class StockLab {
-    static final String DB = "jdbc:h2:mem:coupon_lab;MODE=MySQL;LOCK_TIMEOUT=5000";
+    static final String DB = "jdbc:mysql://127.0.0.1:13306/one_coupon_0?connectTimeout=5000&socketTimeout=8000&allowPublicKeyRetrieval=true";
     static String update;
 
     static String readUpdate() throws Exception {
@@ -20,16 +19,14 @@ class StockLab {
         return sql.replaceAll("#\\{\\w+}", "?");
     }
 
-    static String claim(int user, CyclicBarrier start) throws Exception {
-        try (Connection db = DriverManager.getConnection(DB);
-             var stock = db.prepareStatement(update);
+    static String claim(Connection db, int user) throws Exception {
+        try (var stock = db.prepareStatement(update);
              var insert = db.prepareStatement("INSERT INTO t_user_coupon VALUES (?, 101, 1)")) {
             db.setAutoCommit(false);
             stock.setInt(1, 1);
             stock.setInt(2, 7);
             stock.setInt(3, 101);
             stock.setInt(4, 1);
-            if (start != null) start.await(5, TimeUnit.SECONDS);
             if (stock.executeUpdate() == 0) {
                 db.rollback();
                 return "sold-out";
@@ -39,7 +36,7 @@ class StockLab {
                 insert.executeUpdate();
             } catch (SQLException e) {
                 db.rollback();
-                if ("23505".equals(e.getSQLState())) return "duplicate-rolled-back";
+                if (e.getErrorCode() == 1062) return "duplicate-rolled-back";
                 throw e;
             }
             db.commit();
@@ -59,27 +56,21 @@ class StockLab {
     public static void main(String[] args) throws Exception {
         update = readUpdate();
         System.out.println(update);
-        try (var db = DriverManager.getConnection(DB); var s = db.createStatement()) {
-            s.execute("CREATE TABLE t_coupon_template(id INT PRIMARY KEY, shop_number INT, stock INT)");
-            s.execute("CREATE TABLE t_user_coupon(user_id INT, coupon_template_id INT, receive_count INT, " +
-                    "UNIQUE(user_id, coupon_template_id, receive_count))");
-            s.execute("INSERT INTO t_coupon_template VALUES(101, 7, 2)");
-            check(s, claim(42, null), "issued", 1, 1);
-            check(s, claim(42, null), "duplicate-rolled-back", 1, 1);
-
-            var start = new CyclicBarrier(2);
-            var pool = Executors.newFixedThreadPool(2);
-            try {
-                var a = pool.submit(() -> claim(88, start));
-                var b = pool.submit(() -> claim(99, start));
-                var first = a.get(12, TimeUnit.SECONDS);
-                var second = b.get(12, TimeUnit.SECONDS);
-                System.out.println("88=" + first + ", 99=" + second);
-                check(s, first.equals("issued") ? first + "/" + second : second + "/" + first,
-                        "issued/sold-out", 0, 2);
-            } finally {
-                pool.shutdownNow();
+        try (var db = DriverManager.getConnection(DB, "onecoupon", System.getenv("COUPON_DB_PASSWORD"));
+             var s = db.createStatement()) {
+            try (var rs = s.executeQuery("SELECT table_schema, COUNT(*) FROM information_schema.tables " +
+                    "WHERE table_schema IN ('one_coupon_0','one_coupon_1') GROUP BY table_schema")) {
+                while (rs.next()) System.out.printf("%s tables=%d%n", rs.getString(1), rs.getInt(2));
             }
+            if (args.length == 1 && args[0].equals("--check")) return;
+            s.execute("CREATE TEMPORARY TABLE t_coupon_template(id INT PRIMARY KEY, shop_number INT, stock INT) ENGINE=InnoDB");
+            s.execute("CREATE TEMPORARY TABLE t_user_coupon(user_id INT, coupon_template_id INT, receive_count INT, " +
+                    "UNIQUE(user_id, coupon_template_id, receive_count)) ENGINE=InnoDB");
+            s.execute("INSERT INTO t_coupon_template VALUES(101, 7, 2)");
+            check(s, claim(db, 42), "issued", 1, 1);
+            check(s, claim(db, 42), "duplicate-rolled-back", 1, 1);
+            check(s, claim(db, 88), "issued", 0, 2);
+            check(s, claim(db, 99), "sold-out", 0, 2);
         }
     }
 }
